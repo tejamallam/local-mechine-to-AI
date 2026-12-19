@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets and runtime files never belong in git.
+# (They normally live in %LOCALAPPDATA%\localmcp, outside the repo; these lines are a safety net.)
+config.toml
+*.log
+*.pid
+backups/
+jobs/
+.env

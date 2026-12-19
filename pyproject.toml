@@ -1,0 +1,28 @@
+[project]
+name = "localmcp"
+version = "0.1.0"
+description = "Run PowerShell on this Windows laptop from ChatGPT (or Claude) through an MCP server."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "mcp>=2.4.0",
+]
+
+[project.scripts]
+localmcp = "localmcp.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/localmcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
