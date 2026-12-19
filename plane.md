@@ -1,12 +1,13 @@
-﻿# Plan: our own AI laptop agent (ChatGPT â†’ PowerShell)
+# Plan: our own AI laptop agent (ChatGPT → PowerShell)
 
 Built and tested on Dec 19, 2026. This file describes what was built, why, and which edge cases it handles.
 
 ## 1. Goal
 
 Leave the laptop at home, on and online. From a phone anywhere, tell ChatGPT (or Claude) what to do; it runs
-PowerShell on the laptop and reports back. Text commands only (no screen video), so it is fast and free.
-Limit: it can't click around in apps that have no command line.
+PowerShell on the laptop and reports back. Commands first, because they are fast and exact. For apps that have
+no command line (WhatsApp, settings windows, ...), it can also look at the screen and use the mouse and
+keyboard, one approved plan at a time (section 5.4).
 
 ## 2. Decisions
 
@@ -18,7 +19,7 @@ Limit: it can't click around in apps that have no command line.
 | Login | Secret address, ChatGPT set to "No authentication" (see 5.1 for why not Google sign-in) |
 | What the AI can touch | Anything on the laptop, as the owner's normal Windows user (never admin) |
 | Deletes | **Never allowed** |
-| Needs the owner's yes in chat | Installs, sending data off the laptop, system settings |
+| Needs the owner's yes in chat | Installs, sending data off the laptop, system settings, every mouse/keyboard plan |
 | Everything else | Runs right away |
 | Platform | Windows only for now |
 | GitHub | `tejamallam/local-mechine-to-AI`, committed as tejamallam through repo-only git settings |
@@ -27,20 +28,20 @@ Limit: it can't click around in apps that have no command line.
 
 ```
 Phone (ChatGPT app)
-   â”‚  "check disk space and zip the reports folder"
-   â–¼
-ChatGPT â”€â”€HTTPSâ”€â”€â–º https://<name>.ngrok-free.dev/<secret>/mcp      (ngrok cloud, TLS)
-                        â”‚
-                        â–¼  tunnel (outbound from the laptop, no open ports, no router setup)
+   │  "check disk space and zip the reports folder"
+   ▼
+ChatGPT ──HTTPS──► https://<name>.ngrok-free.dev/<secret>/mcp      (ngrok cloud, TLS)
+                        │
+                        ▼  tunnel (outbound from the laptop, no open ports, no router setup)
                    127.0.0.1:8765   localmcp server (only listens on the laptop itself)
-                        â”‚  1. path must contain the secret, Host header must be ours
-                        â”‚  2. safety check on every command
-                        â”‚  3. audit log
-                        â–¼
+                        │  1. path must contain the secret, Host header must be ours
+                        │  2. safety check on every command
+                        │  3. audit log
+                        ▼
                    PowerShell (normal user, no window, no input, timeout)
-                        â”‚
-                        â–¼
-                   output (trimmed) â”€â”€â–º ChatGPT â”€â”€â–º phone
+                        │
+                        ▼
+                   output (trimmed) ──► ChatGPT ──► phone
 ```
 
 A supervisor script keeps the server and ngrok running and restarts either one within seconds if it stops.
@@ -56,10 +57,16 @@ A supervisor script keeps the server and ngrok running and restarts either one w
 | `run_command` | act | One PowerShell command; output, exit code, `had_errors` |
 | `write_file` | act | Create, overwrite (old copy backed up) or append |
 | `start_job` / `job_status` / `job_output` / `stop_job` | act | Long tasks in the background |
-| `download_file` | act | Link â†’ laptop |
-| `upload_file` | act | Laptop â†’ link, always needs approval |
+| `download_file` | act | Link → laptop |
+| `upload_file` | act | Laptop → link, always needs approval |
+| `list_windows` | read | Open windows (title, program, position, active) and whether the screen is unlocked |
+| `screenshot` | read | Picture of the screen or one window, with a `screenshot_id` for click positions |
+| `ui_elements` | read | Buttons, boxes, list items and texts of a window (Windows accessibility), with ids |
+| `focus_window` | act | Bring a window to the front |
+| `gui_actions` | act | One plan of up to 30 clicks / typing / keys / scrolls / waits; always needs approval; returns an "after" screenshot |
 
-There is no delete tool. Turning `write_tools = false` in the config leaves only the read tools.
+There is no delete tool. Turning `write_tools = false` in the config leaves only the read tools;
+`gui_tools = false` removes the five screen tools.
 
 ## 5. Safety
 
@@ -116,6 +123,52 @@ id itself; ChatGPT's own confirm button on write tools is the second check.
 
 - On the laptop: `scripts\stop.cmd` ends the supervisor, server, ngrok and all jobs at once.
 - From the phone: end the agent session in the ngrok dashboard, or remove the app in ChatGPT.
+
+### 5.4 Screen control (mouse and keyboard)
+
+How the AI works an app: `list_windows` → `ui_elements` (exact, cheap, gives element ids) or `screenshot`
+(when the app draws its own controls) → one `gui_actions` plan → the "after" screenshot shows the result.
+
+- **Every plan needs the owner's yes.** Before asking, the server checks the whole plan and turns it into plain
+  words ("bring 'WhatsApp' to the front; click the 'Search' box; type 'Ravi'; press enter"), naming the
+  element under each click. The approval id covers exactly that plan.
+- **Deletes stay impossible on screen too.**
+  - A click on anything labelled delete / remove / trash / recycle / erase / clear / uninstall / discard / wipe
+    / format / destroy / purge / empty is refused. The label of the element and of its parents is checked,
+    whether the click names an element id or a screen position.
+  - The Delete key (and Shift+Delete) in File Explorer is refused.
+  - Text typed into a terminal, Run box, editor or Explorer's address bar is run through the same command check
+    as `run_command`. All typed text in the plan is joined first, so splitting `del` over two steps doesn't
+    help. A refused command stops the whole plan before it is shown for approval.
+  - Ctrl+Alt+Delete can't be sent.
+- **No admin windows.** Windows (UIPI) blocks input into elevated apps anyway; the plan is refused up front with
+  a clear reason instead of silently doing nothing.
+- **Never clicks blind.** Right before each step it checks: the screen is still unlocked, the target window is
+  still there, in the same place and in front, nobody has moved the mouse, and the element under the point can
+  still be read. If any of that fails it stops and reports which step it reached.
+- **Screenshots go to ChatGPT.** They can show private content; the tool description says so.
+
+### 5.5 Screen edge cases
+
+| Case | Handling |
+| --- | --- |
+| Screen locked, or the sign-in / UAC screen showing | Refused with "unlock the laptop first"; input can't reach a locked desktop |
+| Display asleep | Woken before acting |
+| Several monitors, different scaling (DPI) | Per-monitor DPI aware; positions in the whole virtual screen, negative coordinates included |
+| Clicks on a shrunk screenshot | Each screenshot has an id and its own scale; the server converts image pixels back to screen pixels. Old ids (15 min) are refused |
+| Window moved, resized, closed or covered since the screenshot | Checked before every step; stops instead of clicking the wrong thing |
+| Owner using the mouse at the same time | Detected (cursor not where it was left); stops |
+| Pop-up menus and dialogs | Accepted as part of the window when they belong to it (owner chain or same program) |
+| Swapped mouse buttons | Read from Windows; "click" is always the primary button |
+| Stuck Ctrl/Shift/Alt after an error | Modifiers released before and after every plan, even after a crash |
+| Emoji and other non-ASCII text | Typed as Unicode, not key codes |
+| Bad key names (`ctrl+`, `++`) | Clear error; `plus` / `minus` name those keys |
+| Window can't be brought to the front (focus-stealing rules) | Thread-input trick; if that fails, a clear error |
+| App hangs while reading its elements | Call ends after 60 s; the desktop worker is replaced so the next call works |
+| Two calls at once | One desktop worker; a second call waits up to 5 s, then gets "screen is busy" |
+| Accessibility can't read a point | Stops ("not clicking blind") |
+| Black screenshot (locked, protected video, display off) | Returned with a warning |
+| Plan too big | Max 30 steps, 2,000 typed characters, 10 s per wait, 90 s per plan |
 
 ## 6. Edge cases handled
 
@@ -176,7 +229,12 @@ id itself; ChatGPT's own confirm button on write tools is the second check.
 - Approval relies on the AI asking honestly (accepted for personal use).
 - Anyone with the full address has the same power as ChatGPT. Keep it private; rotate with `new-secret`.
 - ChatGPT plans: custom connectors need developer mode; some plans may limit connectors to read-only.
-- No GUI control: apps without a command line can't be operated.
+- Screen control needs the laptop unlocked and the display on. A locked laptop can still run commands but not
+  click. Leaving it unlocked at home is the owner's trade-off.
+- The screen delete check reads labels. An unlabelled icon that deletes (a bare bin picture with no
+  accessibility name) can't be recognised; the approval step, which names each click, is the backstop.
+- Screenshots and window text are sent to OpenAI as part of the chat.
+- Apps like WhatsApp don't allow bulk or automated messaging in their terms; use it for one-off messages.
 
 ## 8. Compared with what exists
 
@@ -186,7 +244,7 @@ id itself; ChatGPT's own confirm button on write tools is the second check.
 | Cost | Free | Free for now | Pro usage limits | Free |
 | Data | Stays with us | Hosted, metadata only | Screen streamed to OpenAI | Local |
 | Command checks | Parser + text scan, approvals | Their rules | OpenAI's rules | Word block list (project deprecated) |
-| GUI apps | No | No | Yes | No |
+| GUI apps | Yes: approved plans, accessibility + screenshots | No | Yes | No |
 
 ## 9. Files
 
@@ -202,18 +260,23 @@ src/localmcp/
   approvals.py  one-time approval ids
   audit.py      audit log
   config.py     settings (in %LOCALAPPDATA%\localmcp\config.toml, never in git)
+  gui.py        screen control: windows, screenshots, accessibility, mouse and keyboard, plan checks
 scripts/
   start.cmd / start.ps1          checks, starts everything, prints the ChatGPT address
   stop.cmd / stop.ps1            kill switch
   autostart.cmd / autostart.ps1  start at sign-in (-On / -Off)
   run.ps1                        supervisor (keeps server + ngrok alive)
-tests/          129 tests: blocked / approval / allowed commands, bypass attempts, files, protocol
+tests/          151 tests: blocked / approval / allowed commands, bypass attempts, files, protocol, screen
 ```
 
 ## 10. Status and next steps
 
 Done and tested on this laptop (Dec 19, 2026):
-- 129 automated tests pass.
+- 151 automated tests pass.
+- Screen control on throwaway test windows: typed "Ravi 👋" and clicked a button; a Delete button was refused
+  by element and by position; a moved window stopped the plan; `del` typed into a terminal (also split over two
+  steps), Delete/Shift+Delete in Explorer and a command in Explorer's address bar were all refused; the test
+  file survived.
 - Through the real ngrok address: tools listed in 0.4 s, commands run, a delete was refused, an install
   asked for approval, a wrong secret got 404.
 - Killed the server and ngrok on purpose: both came back within 2 s.
@@ -223,4 +286,6 @@ Next:
 1. Owner: run `scripts\start.cmd`, add the printed address in ChatGPT (developer mode, "No authentication").
 2. Owner: try it from the phone; report anything ChatGPT gets refused that it should be allowed to do.
 3. Optional: `scripts\autostart.cmd -On`; set the lid to "Do nothing" when plugged in.
-4. Later, if shared: replace the secret address with a real OAuth login page.
+4. Owner: after updating, run `scripts\stop.cmd` then `scripts\start.cmd`, and refresh the app in ChatGPT so
+   it sees the screen tools.
+5. Later, if shared: replace the secret address with a real OAuth login page.

@@ -5,8 +5,10 @@ description = "Run PowerShell on this Windows laptop from ChatGPT (or Claude) th
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "comtypes>=1.5.0",
     "httpx>=0.29.0",
     "mcp>=2.4.0",
+    "pillow>=13.0.0",
 ]
 
 [project.scripts]

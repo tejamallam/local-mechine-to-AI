@@ -16,7 +16,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ToolAnnotations
 from starlette.requests import Request
@@ -52,6 +52,11 @@ Rules:
 5. Relative paths start at the user's home folder. Prefer the read tools (list_dir, read_file,
    search_files, system_info) for looking around; they are faster than run_command.
 6. Overwriting a file with write_file or download_file keeps a backup copy; say where it is.
+7. Screen (apps without a command line): list_windows, then ui_elements(window) to read a window and get
+   clickable element ids (cheaper and more exact than screenshots); use screenshot when you need to see it.
+   Then send ONE gui_actions plan with all the steps (click by element id or by screenshot_id + x, y; type;
+   key; wait) and the window name. Every plan needs the user's yes, and returns an "after" screenshot.
+   Clicking delete-type buttons and deleting with the keyboard are refused. The screen must be unlocked.
 """
 
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -92,6 +97,7 @@ def setup_logging(settings: Settings) -> None:
         logging.getLogger(name).handlers.clear()
         logging.getLogger(name).propagate = True
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("comtypes").setLevel(logging.WARNING)  # chatty about its generated-code cache
 
 
 def _code_dirs() -> list[Path]:
@@ -112,6 +118,16 @@ class LaptopAgent:
         self.jobs = JobManager(settings.jobs_dir, settings.max_jobs, settings.shell)
         self.protected = [settings.home, *_code_dirs()]
         self._slots = threading.BoundedSemaphore(MAX_PARALLEL_COMMANDS)
+        self._desktop = None
+
+    @property
+    def desktop(self):
+        if not self.settings.gui_tools:
+            raise ToolError("Screen tools are switched off on this laptop (gui_tools = false in config.toml).")
+        if self._desktop is None:
+            from .gui import Desktop  # imported only when used: it switches the process to real-pixel (DPI) mode
+            self._desktop = Desktop()
+        return self._desktop
 
     # --- helpers ---------------------------------------------------------------------------------
 
@@ -135,7 +151,8 @@ class LaptopAgent:
             return "localmcp"
         return None
 
-    def _gate(self, tool: str, key_args: dict, verdict: Verdict, approval_id: str | None) -> dict | None:
+    def _gate(self, tool: str, key_args: dict, verdict: Verdict, approval_id: str | None,
+              in_words: list[str] | None = None) -> dict | None:
         """None means go ahead. Otherwise the answer to send back instead of running."""
         if verdict.decision == BLOCK:
             return {
@@ -159,6 +176,8 @@ class LaptopAgent:
                              "approve. Only if they clearly say yes, call the same tool again with the same "
                              f"arguments and approval_id='{new_id}'. Never approve for them.",
             }
+            if in_words:
+                answer["in_plain_words"] = in_words
             if approval_id:
                 answer["note"] = ("The approval_id you sent was wrong, used already, expired, or was for different "
                                   "arguments. Ask the user again.")
@@ -287,6 +306,39 @@ class LaptopAgent:
         result = transfer.upload_file(p, url, method, form_field, self.settings.max_transfer_mb * MB)
         return {"status": "done", **result}
 
+    # --- screen tools ----------------------------------------------------------------------------
+
+    def list_windows(self) -> dict:
+        return self.desktop.windows()
+
+    def screenshot(self, window: str | None = None, max_width: int = 1280) -> tuple[dict, bytes]:
+        max_width = max(320, min(int(max_width or 1280), 2560))
+        return self.desktop.screenshot(window, max_width)
+
+    def ui_elements(self, window: str, max_elements: int = 150) -> dict:
+        return self.desktop.ui_elements(window, max(10, min(int(max_elements or 150), 400)))
+
+    def focus_window(self, window: str) -> dict:
+        self._require_write()
+        return self.desktop.focus_window(window)
+
+    def gui_actions(self, steps: list[dict], window: str | None = None, approval_id: str | None = None,
+                    max_width: int = 1280) -> tuple[dict, bytes | None] | dict:
+        self._require_write()
+        desktop = self.desktop
+        in_words, refusals = desktop.plan(window, steps)
+        if refusals:
+            return {"status": "blocked", "reasons": refusals, "plan": in_words,
+                    "next_step": "Tell the user it was refused and why. Deleting is never allowed through this "
+                                 "agent, on screen either; the user must do it themselves."}
+        verdict = Verdict()
+        verdict.need_approval("screen", f"{len(steps)} step(s)" + (f" in '{window}'" if window else ""))
+        gate = self._gate("gui_actions", {"window": window, "steps": steps}, verdict, approval_id, in_words)
+        if gate:
+            return gate
+        max_width = max(320, min(int(max_width or 1280), 2560))
+        return desktop.perform(window, steps, max_width)
+
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -296,13 +348,16 @@ def _audited(agent: LaptopAgent, name: str, fn: Callable[..., dict]) -> Callable
     """Wrap a tool: turn errors into plain answers, and write every call to the audit log."""
 
     @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> dict:
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
         started = time.monotonic()
         call_args = dict(kwargs)
         if "content" in call_args:
             call_args["content"] = f"<{len(call_args['content'])} chars, sha {_sha(call_args['content'])}>"
+        image = None
         try:
             result = fn(*args, **kwargs)
+            if isinstance(result, tuple):  # screen tools: (details, JPEG bytes or None)
+                result, image = result
         except ToolError as exc:
             result = {"status": "error", "error": str(exc)}
         except Exception as exc:  # report, don't crash the server
@@ -310,10 +365,13 @@ def _audited(agent: LaptopAgent, name: str, fn: Callable[..., dict]) -> Callable
             result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
         try:
             agent.audit.write(name, call_args, status=result.get("status"), exit_code=result.get("exit_code"),
-                              reasons=result.get("reasons") or result.get("why"), error=result.get("error"),
+                              reasons=result.get("reasons") or result.get("why") or result.get("stopped_because"),
+                              error=result.get("error"), image=bool(image),
                               seconds=round(time.monotonic() - started, 2))
         except OSError:
             log.exception("could not write the audit log")
+        if name in IMAGE_TOOLS:
+            return [result, Image(data=image, format="jpeg")] if image else [result]
         return result
 
     wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
@@ -342,7 +400,26 @@ TOOL_DOCS: dict[str, tuple[str, ToolAnnotations, bool]] = {
                       "unless overwrite is true (then a backup is kept).", NETWORK, True),
     "upload_file": ("Send a laptop file to an http(s) link with PUT, or POST as a form field. Always needs the "
                     "user's approval.", NETWORK, True),
+    "list_windows": ("Open app windows (title, program, position, which is active), and whether the screen is "
+                     "unlocked.", READ, False),
+    "screenshot": ("Picture of the whole screen, or of one window (brought to the front first). Returns a "
+                   "screenshot_id: click positions in gui_actions are x, y in this image's pixels. The picture "
+                   "is sent to the chat, so it may contain private content.", READ, False),
+    "ui_elements": ("Read a window through Windows accessibility: buttons, boxes, list items and texts with "
+                    "their positions and ids for gui_actions. Cheaper and more exact than screenshots; also "
+                    "shows the text the window displays.", READ, False),
+    "focus_window": ("Bring a window to the front (restores it if minimized).", ACT, True),
+    "gui_actions": ("Use the mouse and keyboard: ONE plan of up to 30 steps, run in order, after the user's "
+                    "approval. window: the app to work in (title part or program name, e.g. 'WhatsApp'). "
+                    "Steps: {action: click | double_click | right_click | middle_click | move, element: <id "
+                    "from ui_elements>} or {action: click, screenshot_id, x, y}; {action: scroll, element or "
+                    "screenshot_id+x+y, amount: notches, + is up}; {action: type, text}; {action: key, keys: "
+                    "'enter' | 'ctrl+f' | 'alt+tab' ...}; {action: wait, ms}. Stops early if the screen changes "
+                    "under it, and always returns an 'after' screenshot.", ACT, True),
 }
+
+IMAGE_TOOLS = {"screenshot", "gui_actions"}
+GUI_TOOLS = {"list_windows", "screenshot", "ui_elements", "focus_window", "gui_actions"}
 
 
 def build_server(settings: Settings) -> tuple[MCPServer, LaptopAgent]:
@@ -351,8 +428,11 @@ def build_server(settings: Settings) -> tuple[MCPServer, LaptopAgent]:
     for name, (description, annotations, is_write) in TOOL_DOCS.items():
         if is_write and not settings.write_tools:
             continue
+        if name in GUI_TOOLS and not settings.gui_tools:
+            continue
         fn = getattr(agent, name)
-        mcp.add_tool(_audited(agent, name, fn), name=name, description=description, annotations=annotations)
+        mcp.add_tool(_audited(agent, name, fn), name=name, description=description, annotations=annotations,
+                     structured_output=False if name in IMAGE_TOOLS else None)
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:

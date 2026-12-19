@@ -233,6 +233,7 @@ CATEGORY_TEXT = {
     "install": "installs software",
     "send": "sends data off the laptop",
     "system": "changes a system setting",
+    "screen": "uses the mouse and keyboard on the laptop's screen",
 }
 
 

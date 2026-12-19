@@ -43,6 +43,10 @@ max_output_bytes = 20000
 
 # Stop Windows from sleeping while the agent runs (closing the lid can still sleep it).
 keep_awake = true
+
+# Screen tools: list_windows, screenshot, ui_elements (look) and focus_window, gui_actions (act; every
+# gui_actions plan needs your yes). Screenshots are sent to ChatGPT. false = no screen access at all.
+gui_tools = true
 """
 
 
@@ -67,6 +71,7 @@ class Settings:
     approval_ttl_seconds: int = 600
     shell: str = "auto"
     keep_awake: bool = True
+    gui_tools: bool = True
 
     @property
     def config_path(self) -> Path:

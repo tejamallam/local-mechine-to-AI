@@ -44,9 +44,22 @@ session, which cuts ChatGPT off until the laptop restarts it. Removing the app i
 ## Safety rules
 
 - **Deletes: never.** There is no delete tool, and commands that delete are refused.
-- **Installs, sending data off the laptop, system settings: ask first.** ChatGPT shows you the exact
+- **Installs, sending data off the laptop, system settings, mouse/keyboard plans: ask first.** ChatGPT shows you the exact
   command and runs it only after you say yes in the chat.
 - **Everything else runs right away**, as your normal Windows user (never as admin).
+
+## Screen control (apps without a command line)
+
+ChatGPT can also see the screen and use the mouse and keyboard, for apps like WhatsApp:
+`list_windows`, `screenshot`, `ui_elements` (reads a window's buttons and text), `focus_window`, and
+`gui_actions` (one plan of clicks, typing and keys).
+
+- Every `gui_actions` plan asks you first, in plain words ("click the 'Send' button; type 'Hi'").
+- Deletes are refused on screen too: delete/remove/trash-style buttons, the Delete key in File Explorer, and
+  delete commands typed into terminals or the Run box.
+- It stops instead of guessing if the screen changes, the window moves, or you touch the mouse.
+- The laptop must be unlocked with the display on. Screenshots are sent to ChatGPT.
+- Turn it off with `gui_tools = false` in the config.
 
 ## Settings
 
@@ -57,6 +70,7 @@ session, which cuts ChatGPT off until the laptop restarts it. Removing the app i
 | `public_host` | found by `start.cmd` | your ngrok address |
 | `port` | 8765 | local port (only 127.0.0.1) |
 | `write_tools` | true | false = look-around tools only |
+| `gui_tools` | true | false = no screen, mouse or keyboard tools |
 | `command_timeout` | 60 | seconds before `run_command` is stopped |
 | `max_output_bytes` | 20000 | biggest output sent back |
 | `keep_awake` | true | stop Windows sleeping while running |
